@@ -1,0 +1,458 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Stickman Evolution Runner — Pro</title>
+  <meta name="description" content="A smooth 2D stickman evolution runner built with HTML5 Canvas. Keyboard-controlled, no auto-run, particle FX, glow eyes, cinematic finale with typewriter text." />
+  <style>
+    :root {
+      --bg: #0e0e10;
+      --fg: #eaeaea;
+      --muted: #b9b9c0;
+      --accent: #ff3b3b; /* eye glow */
+    }
+    html, body {
+      margin: 0; padding: 0; height: 100%; overflow: hidden;
+      background: var(--bg); color: var(--fg);
+      font-family: Inter, system-ui, -apple-system, Segoe UI, Roboto, Ubuntu, Cantarell, Noto Sans, Helvetica, Arial;
+      user-select: none; -webkit-user-select: none; touch-action: manipulation;
+    }
+    canvas#game { display:block; width:100vw; height:100vh; }
+
+    /* HUD */
+    .hud { position:fixed; inset:12px 12px auto 12px; display:flex; gap:12px; align-items:center; justify-content:space-between; pointer-events:none; mix-blend-mode:difference; }
+    .hud .left, .hud .right { display:flex; gap:12px; align-items:center; }
+    .badge {
+      pointer-events:auto; background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.14);
+      padding:8px 12px; border-radius:12px; box-shadow:0 8px 24px rgba(0,0,0,0.35);
+      backdrop-filter: blur(4px);
+    }
+    .controls { font-size:12px; letter-spacing:.06em; text-transform:uppercase; color:var(--muted); }
+    .controls kbd { background:rgba(255,255,255,0.08); border:1px solid rgba(255,255,255,0.2); border-bottom-width:2px; padding:2px 6px; border-radius:6px; margin:0 2px; font-weight:700; color:var(--fg); }
+    .score { font-weight:800; font-variant-numeric: tabular-nums; letter-spacing:.08em; }
+    .cta { position:fixed; left:50%; bottom:28px; transform:translateX(-50%); padding:10px 14px; border-radius:999px; opacity:.85; transition:.2s ease; pointer-events:none; }
+    .cta.show { opacity:1; }
+    .hint { font-size:12px; color:var(--muted); text-align:center; letter-spacing:.05em; }
+  </style>
+</head>
+<body>
+  <canvas id="game" aria-label="Stickman Evolution Runner"></canvas>
+
+  <div class="hud">
+    <div class="left">
+      <div class="badge controls">Move <kbd>←</kbd><kbd>→</kbd> or <kbd>Q</kbd><kbd>D</kbd> • Hold to crawl / boost</div>
+    </div>
+    <div class="right">
+      <div class="badge score" id="score">00000</div>
+    </div>
+  </div>
+  <div class="cta badge hint" id="hint">Press <kbd>→</kbd> or <kbd>D</kbd> to start</div>
+
+  <script>
+  (() => {
+    // =========================
+    // Utility helpers
+    // =========================
+    const clamp = (v, a, b) => Math.min(Math.max(v, a), b);
+    const lerp = (a, b, t) => a + (b - a) * t;
+    const easeExp = (v, dt) => 1 - Math.pow(v, dt); // for smooth approach
+
+    // =========================
+    // Canvas & Resize
+    // =========================
+    const canvas = document.getElementById('game');
+    const ctx = canvas.getContext('2d');
+    const size = { w: 0, h: 0, dpr: window.devicePixelRatio || 1 };
+    function resize() {
+      size.w = Math.max(320, window.innerWidth);
+      size.h = Math.max(240, window.innerHeight);
+      size.dpr = window.devicePixelRatio || 1;
+      canvas.width = Math.floor(size.w * size.dpr);
+      canvas.height = Math.floor(size.h * size.dpr);
+      canvas.style.width = size.w + 'px';
+      canvas.style.height = size.h + 'px';
+      ctx.setTransform(size.dpr, 0, 0, size.dpr, 0, 0);
+    }
+    window.addEventListener('resize', resize, { passive: true });
+    resize();
+
+    const GROUND_Y = () => size.h * 0.78;
+
+    // =========================
+    // Input (Keyboard + Touch)
+    // =========================
+    const input = { left:false, right:false, any:false };
+    function setKey(k, on) {
+      if (k === 'arrowleft' || k === 'left' || k === 'a' || k === 'q') input.left = on;
+      if (k === 'arrowright' || k === 'right' || k === 'd') input.right = on;
+      input.any = input.left || input.right;
+    }
+    window.addEventListener('keydown', (e) => setKey(e.key.toLowerCase(), true));
+    window.addEventListener('keyup',   (e) => setKey(e.key.toLowerCase(), false));
+
+    // Simple mobile support: tap left/right half of screen
+    canvas.addEventListener('pointerdown', (e) => {
+      const leftHalf = e.clientX < size.w * 0.5;
+      input[leftHalf ? 'left' : 'right'] = true; input.any = true;
+    });
+    window.addEventListener('pointerup', () => { input.left = input.right = false; input.any = false; });
+
+    // =========================
+    // Game State Machine
+    // =========================
+    const STATE = { TITLE:0, PLAYING:1, FINALE:2 };
+    let gameState = STATE.TITLE;
+    const scoreEl = document.getElementById('score');
+    const hintEl  = document.getElementById('hint');
+    const MAX_SCORE = 99999;
+
+    // =========================
+    // Particle System (dust)
+    // =========================
+    class ParticlePool {
+      constructor(capacity) {
+        this.ps = new Array(capacity).fill(null).map(() => ({alive:false,x:0,y:0,vx:0,vy:0,life:0,ttl:0,size:0}));
+        this.i = 0;
+      }
+      spawn(x, y, vx, vy, ttl, size) {
+        const p = this.ps[this.i];
+        this.i = (this.i + 1) % this.ps.length;
+        p.alive = true; p.x=x; p.y=y; p.vx=vx; p.vy=vy; p.life=0; p.ttl=ttl; p.size=size;
+      }
+      update(dt) {
+        for (const p of this.ps) if (p.alive) {
+          p.life += dt; if (p.life >= p.ttl) { p.alive = false; continue; }
+          p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 200 * dt; // gravity on dust
+        }
+      }
+      draw(ctx) {
+        for (const p of this.ps) if (p.alive) {
+          const a = 1 - (p.life / p.ttl);
+          ctx.globalAlpha = a * 0.6;
+          ctx.fillStyle = '#c9c9cf';
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, p.size, 0, Math.PI*2);
+          ctx.fill();
+        }
+        ctx.globalAlpha = 1;
+      }
+    }
+
+    // =========================
+    // Wind Streaks (background parallax)
+    // =========================
+    class Streaks {
+      constructor(count) {
+        this.count = count;
+        this.seeds = new Array(count).fill(0).map((_,i)=>({x:Math.random(),y:Math.random()}));
+      }
+      draw(ctx, t, speed) {
+        const yMax = GROUND_Y() - 40;
+        for (let i=0;i<this.count;i++) {
+          const s = this.seeds[i];
+          const len = 20 + (i%7)*6;
+          const par = 0.2 + (i%5)*0.12;
+          const px = ((s.x*size.w) + (t * speed * par)) % (size.w + len);
+          const py = (s.y * yMax);
+          ctx.globalAlpha = 0.05 + (i%5)*0.04;
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(px - len, py, len, 2);
+        }
+        ctx.globalAlpha = 1;
+      }
+    }
+
+    // =========================
+    // Stickman Character
+    // =========================
+    class Stickman {
+      constructor() {
+        this.baseHeadR = 12; this.torsoLen = 24; this.t = 0;
+        this.posX = () => size.w * 0.28;
+        this.posY = () => GROUND_Y();
+        this.evolution = { neck:false, arm1:false, arm2:false, eye1:false, eye2:false, leg1:false, leg2:false };
+        this.eyeGlow = 0; // 0..1
+        this.wink = 0;    // 0..1 (1 closed)
+      }
+      setByScore(sc) {
+        const e = this.evolution;
+        e.neck = sc >= 20; e.arm1 = sc >= 40; e.arm2 = sc >= 60; e.eye1 = sc >= 80; e.eye2 = sc >= 100; e.leg1 = sc >= 150; e.leg2 = sc >= 200;
+        // Red glow ramps up after eyes appear
+        this.eyeGlow = e.eye1 ? clamp((sc-80)/60, 0, 1) : 0;
+      }
+      draw(ctx, speed) {
+        const x = this.posX();
+        const y = this.posY();
+        const e = this.evolution;
+        const headR = this.baseHeadR + (e.neck?1:0) + (e.arm2?1:0);
+        const strideHz = Math.max(1.0, speed / 170);
+        const bob = Math.sin(this.t * strideHz * Math.PI * 2) * (e.leg2 ? 4 : e.leg1 ? 3 : 2);
+
+        // Shadow
+        ctx.globalAlpha = 0.25; ctx.fillStyle = '#000';
+        ctx.beginPath(); ctx.ellipse(x + 2, y + 6, headR * 0.9, 4, 0, 0, Math.PI * 2); ctx.fill(); ctx.globalAlpha = 1;
+
+        // Head
+        ctx.fillStyle = '#111'; ctx.strokeStyle = '#111'; ctx.lineWidth = 3;
+        ctx.beginPath(); ctx.arc(x, y - headR - 10 + bob, headR, 0, Math.PI * 2); ctx.fill();
+
+        // Eyes (white cores + red glow)
+        if (e.eye1) {
+          const eyeY = y - headR - 14 + bob;
+          const eyeX1 = x - 4, eyeX2 = x + 4; // left, right
+
+          // glow using shadowBlur
+          ctx.save();
+          ctx.shadowColor = 'rgba(255,59,59,' + (0.35 + 0.4*this.eyeGlow) + ')';
+          ctx.shadowBlur = 12 + 18 * this.eyeGlow;
+          ctx.fillStyle = '#ffffff';
+
+          // right eye always at eye1
+          ctx.beginPath();
+          ctx.arc(eyeX2, eyeY, 1.6, 0, Math.PI*2); ctx.fill();
+
+          // left eye when eye2
+          if (e.eye2) {
+            ctx.beginPath();
+            const r = 1.6 * (1 - 0.75 * this.wink); // wink closes left eye
+            ctx.arc(eyeX1, eyeY, Math.max(0.2, r), 0, Math.PI*2); ctx.fill();
+          }
+          ctx.restore();
+        }
+
+        if (e.neck) {
+          ctx.strokeStyle = '#eaeaea'; ctx.lineCap='round'; ctx.lineWidth=3;
+          const neckTopY = y - headR - 10 + bob;
+          const torsoLen = this.torsoLen + (e.leg2 ? 6 : 0);
+          // neck/torso
+          ctx.beginPath(); ctx.moveTo(x, neckTopY); ctx.lineTo(x, neckTopY + torsoLen); ctx.stroke();
+
+          const shoulderY = neckTopY + 8; const hipY = neckTopY + torsoLen;
+          const armSwing = Math.sin(this.t * strideHz * Math.PI * 2) * (e.leg2 ? 16 : 10);
+          const legSwing = Math.sin(this.t * strideHz * Math.PI * 2 + Math.PI/2) * (e.leg2 ? 16 : 10);
+
+          // Arms
+          if (e.arm1) { ctx.beginPath(); ctx.moveTo(x, shoulderY); ctx.lineTo(x + (10 + armSwing * 0.4), shoulderY + 12); ctx.stroke(); }
+          if (e.arm2) { ctx.beginPath(); ctx.moveTo(x, shoulderY); ctx.lineTo(x - (10 - armSwing * 0.4), shoulderY + 12); ctx.stroke(); }
+
+          // Legs
+          if (e.leg1) { ctx.beginPath(); ctx.moveTo(x, hipY); ctx.lineTo(x + (10 + legSwing * 0.4), hipY + 16); ctx.stroke(); }
+          if (e.leg2) { ctx.beginPath(); ctx.moveTo(x, hipY); ctx.lineTo(x - (10 - legSwing * 0.4), hipY + 16); ctx.stroke(); }
+        }
+      }
+    }
+
+    // =========================
+    // Finale: Typewriter per-word sequence
+    // =========================
+    class Typewriter {
+      constructor(sentence) {
+        this.words = sentence.split(/\s+/);
+        this.wordIndex = 0; this.letters = 0; this.timer = 0;
+        this.state = 'typing'; // typing -> hold -> fading -> next
+        this.alpha = 1;
+      }
+      update(dt) {
+        if (this.wordIndex >= this.words.length) return;
+        const speed = 18; // letters per second
+        if (this.state === 'typing') {
+          this.timer += dt * speed;
+          this.letters = Math.min(this.words[this.wordIndex].length, Math.floor(this.timer));
+          if (this.letters >= this.words[this.wordIndex].length) { this.state = 'hold'; this.timer = 0; }
+        } else if (this.state === 'hold') {
+          this.timer += dt; if (this.timer >= 0.6) { this.state = 'fading'; this.timer = 0; this.alpha = 1; }
+        } else if (this.state === 'fading') {
+          this.alpha = Math.max(0, this.alpha - dt * 1.5);
+          if (this.alpha <= 0) { this.wordIndex++; this.letters = 0; this.timer = 0; this.state = 'typing'; this.alpha = 1; }
+        }
+      }
+      draw(ctx) {
+        const centerX = size.w * 0.5; const y = size.h * 0.3;
+        ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        ctx.font = '700 28px Inter, system-ui, sans-serif';
+        // Draw already completed words faded out fully
+        const shownWords = this.words.slice(0, this.wordIndex).join(' ');
+        if (shownWords.length) { ctx.globalAlpha = 0.15; ctx.fillStyle = '#ffffff'; ctx.fillText(shownWords, centerX, y); }
+        // Draw active word letter-by-letter
+        if (this.wordIndex < this.words.length) {
+          const current = this.words[this.wordIndex].slice(0, this.letters);
+          ctx.globalAlpha = this.alpha; ctx.fillStyle = '#ffffff'; ctx.fillText(current, centerX, y);
+        }
+        ctx.globalAlpha = 1;
+      }
+      finished() { return this.wordIndex >= this.words.length; }
+    }
+
+    // =========================
+    // Runner (movement/score/physics)
+    // =========================
+    const runner = {
+      speed: 0, targetSpeed: 0, minSpeed: 0, maxSpeed: 320, accel: 340, decel: 480,
+      stepLenPx: 40, distAccum: 0, score: 0, x: () => size.w * 0.28, y: () => GROUND_Y(),
+    };
+
+    const dust = new ParticlePool(140);
+    const streaks = new Streaks(70);
+    const hero = new Stickman();
+
+    // Finale vars
+    let finale = { started:false, t:0, typewriter:null };
+
+    function update(dt) {
+      // ===== State transitions
+      if (gameState === STATE.TITLE) {
+        if (input.any) { gameState = STATE.PLAYING; hintEl.textContent = 'Hold → or D to crawl • ←/Q to brake'; hintEl.classList.add('show'); setTimeout(()=>hintEl.classList.remove('show'), 1200); }
+      }
+
+      // ===== Movement strictly based on input (NO auto-run)
+      if (gameState === STATE.PLAYING) {
+        if (input.right && !input.left) runner.targetSpeed = runner.maxSpeed * 0.6; // crawl/boost
+        else if (input.left && !input.right) runner.targetSpeed = 0; // brake to stop
+        else runner.targetSpeed = 0; // no input => stop
+
+        // smooth approach to target speed
+        const blend = easeExp(0.00008, dt); // higher stability
+        runner.speed = lerp(runner.speed, runner.targetSpeed, blend);
+
+        // distance & score
+        const dx = runner.speed * dt;
+        runner.distAccum += dx;
+        while (runner.distAccum >= runner.stepLenPx) {
+          runner.distAccum -= runner.stepLenPx;
+          if (runner.score < MAX_SCORE) runner.score++;
+        }
+
+        // FX: spawn dust when moving
+        if (runner.speed > 30) {
+          const baseX = hero.posX();
+          const baseY = hero.posY();
+          const spread = 16;
+          const n = Math.min(4, 1 + Math.floor(runner.speed / 120));
+          for (let i=0;i<n;i++) {
+            const ang = (Math.random()*0.6 + 2.4); // backwards
+            const spd = 40 + Math.random()*80;
+            const vx = Math.cos(ang) * spd - runner.speed * 0.2;
+            const vy = Math.sin(ang) * spd;
+            dust.spawn(baseX + (Math.random()-0.5)*spread, baseY + 2 + Math.random()*6, vx, vy, 0.45+Math.random()*0.35, 1 + Math.random()*1.6);
+          }
+        }
+
+        // Evolution
+        hero.setByScore(runner.score);
+
+        // Trigger finale once fully formed & threshold
+        if (!finale.started && hero.evolution.leg2 && runner.score >= 260) {
+          finale.started = true; gameState = STATE.FINALE; finale.t = 0;
+          // Prepare typewriter
+          finale.typewriter = new Typewriter('hello, this is me, the creation of the greatest of all time, Shady.');
+          // Freeze motion
+          runner.targetSpeed = 0; runner.speed = 0;
+        }
+      }
+
+      // Finale logic: levitate + wink + message
+      if (gameState === STATE.FINALE) {
+        finale.t += dt;
+        // Make him levitate upwards smoothly
+        const rise = Math.min(160, finale.t * 48);
+        GROUND_OFFSET = -rise; // use in draw to shift hero up
+        // Wink after a short delay
+        hero.wink = clamp((finale.t - 1.2) * 0.8, 0, 1);
+        // Update typewriter
+        finale.typewriter.update(dt);
+      }
+
+      // Particles & clock
+      hero.t += dt;
+      dust.update(dt);
+
+      // HUD
+      scoreEl.textContent = String(Math.min(runner.score, MAX_SCORE)).padStart(5, '0');
+    }
+
+    // =========================
+    // Rendering
+    // =========================
+    let GROUND_OFFSET = 0; // used only during finale for levitation visual
+
+    function drawGround(t) {
+      const baseY = GROUND_Y() + GROUND_OFFSET;
+      // Parallax stripes
+      ctx.strokeStyle = '#1f1f23'; ctx.lineWidth = 2;
+      for (let i=0;i<6;i++) {
+        const off = ((t * (0.4 + i * 0.15)) * (50 + runner.speed)) % (80 + i*20);
+        ctx.beginPath(); ctx.moveTo(-off, baseY + i*6); ctx.lineTo(size.w + 200, baseY + i*6); ctx.stroke();
+      }
+      // Ground line
+      ctx.strokeStyle = '#eaeaea'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(0, baseY); ctx.lineTo(size.w, baseY); ctx.stroke();
+    }
+
+    function drawBackdrop(t) {
+      streaks.draw(ctx, t*0.06, runner.speed*0.5);
+      // Subtle stars/particles
+      const yMax = GROUND_Y() - 40;
+      for (let i=0;i<60;i++) {
+        const px = ((i*173 + t*0.05*(30 + runner.speed)) % size.w);
+        const py = (i*97) % yMax;
+        ctx.globalAlpha = 0.08 + ((i%5)*0.04); ctx.fillStyle = '#ffffff';
+        ctx.fillRect(px, py, 2, 2);
+      }
+      ctx.globalAlpha = 1;
+    }
+
+    function draw(now) {
+      ctx.clearRect(0, 0, size.w, size.h);
+      drawBackdrop(now);
+      drawGround(now);
+      // apply levitation offset for hero only
+      ctx.save();
+      ctx.translate(0, GROUND_OFFSET);
+      hero.draw(ctx, runner.speed);
+      ctx.restore();
+
+      // Particles on top
+      dust.draw(ctx);
+
+      // Title / prompts
+      if (gameState === STATE.TITLE && (Math.floor(now*2)%2===0)) {
+        ctx.textAlign='center'; ctx.textBaseline='middle'; ctx.font='700 22px Inter, system-ui, sans-serif';
+        ctx.fillStyle = 'rgba(255,255,255,0.8)';
+        ctx.fillText('Press → or D to start crawling', size.w*0.5, size.h*0.6);
+      }
+
+      // Finale overlay
+      if (gameState === STATE.FINALE && finale.typewriter) {
+        // dim background
+        ctx.fillStyle = 'rgba(14,14,16,0.45)';
+        ctx.fillRect(0,0,size.w,size.h);
+        finale.typewriter.draw(ctx);
+      }
+    }
+
+    // =========================
+    // Main Loop
+    // =========================
+    let last = performance.now()/1000;
+    function loop(ts) {
+      const now = ts/1000; const dt = clamp(now - last, 0, 0.045); last = now;
+      update(dt);
+      draw(now);
+      requestAnimationFrame(loop);
+    }
+    requestAnimationFrame(loop);
+
+    // Focus handling: on background, stop immediately
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) { runner.targetSpeed = 0; runner.speed = 0; }
+    });
+
+    // Accessibility: prevent space/arrow scrolling on page
+    window.addEventListener('keydown', (e) => {
+      if (["ArrowLeft","ArrowRight","Space"].includes(e.key)) e.preventDefault();
+    }, { passive: false });
+  })();
+  </script>
+</body>
+</html>
